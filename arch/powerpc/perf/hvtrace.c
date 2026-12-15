@@ -8,22 +8,27 @@
  * its event is enabled, so the PMU works in two parts:
  *
  *   perf_event_open(session event)      group leader
- *   perf_event_open(target event) x N   group members
+ *   perf_event_open(target event) x N   group members; CONFIGURE each
+ *   enable the group                    START every target
+ *   ... workload ...
+ *   disable a target event              STOP that target
+ *   close all events                    DECONFIGURE what is left
  *
- * This part only checks and records the events of a session, so that they can
- * be opened and closed. No hcall is made yet. The record format of the AUX
- * area is in <asm/hvtrace.h>.
+ * The traces are not dumped yet: that comes with the AUX stream.
  *
- * The PMU callbacks only note what happened and kick one work item through an
- * irq_work.
+ * All hcalls are done by one work item, queued on the CPU of the session
+ * event. The PMU callbacks only note what happened and kick that work through
+ * an irq_work.
  *
  * Locking, outermost first:
  *
- *   hvt_mutex   the session pointer and the target table. Held by the work for
- *               a step, and by event_init() for a target.
+ *   hvt_mutex   the session pointer, and the session's phase, deadline and
+ *               target table. Held by the work for a step, and by
+ *               event_init() for a target.
  *   hvt_lock    hvt_ses (with hvt_mutex for writing), session::sink,
  *               session::nr_events and hvt_target::event. A spinlock, so
  *               it can be taken from event->destroy.
+ *   aux_lock    session::sink_running.
  */
 #define pr_fmt(fmt) "hvtrace: " fmt
 
@@ -31,8 +36,10 @@
 #include <linux/capability.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/irq_work.h>
+#include <linux/jiffies.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -42,10 +49,14 @@
 #include <linux/workqueue.h>
 
 #include <asm/firmware.h>
+#include <asm/hvcall.h>
 #include <asm/hvtrace.h>
 #include <asm/kvm_guest.h>
+#include <asm/plpar_wrappers.h>
 
 #define HVT_MAX_TARGETS		256
+#define HVT_POLL_MS		20	/* how often target events are looked at */
+#define HVT_BUSY_MAX_MS		30000	/* give up on an hcall busy this long */
 
 #define HVT_CFG_TYPE		GENMASK_ULL(7, 0)
 #define HVT_CFG_NODE		GENMASK_ULL(23, 8)
@@ -59,17 +70,34 @@ struct hvt_target {
 	struct hvt_session	*ses;
 	struct perf_event	*event;		/* NULL once destroyed; hvt_lock */
 	u16			type, node, chip, core;
+	bool			configured, started, stopped;
+	u32			status;		/* enum hvtrace_status of its END */
+	long			rc;
+};
+
+enum hvt_phase {
+	HVT_OPEN,	/* session event open, targets being added */
+	HVT_TRACING,	/* targets started */
+	HVT_DONE,	/* the traces have ended, or the session was aborted */
 };
 
 struct hvt_session {
 	/* fixed once the session is published */
 	int			cpu;
+	u32			duration_ms;
+	bool			nowrap;
+	raw_spinlock_t		aux_lock;
 
 	/* hvt_lock */
 	struct perf_event	*sink;		/* the session event */
 	int			nr_events;	/* events not yet destroyed */
 
+	/* aux_lock */
+	bool			sink_running;
+
 	/* hvt_mutex */
+	enum hvt_phase		phase;
+	unsigned long		deadline;
 	int			nr;
 	struct hvt_target	t[HVT_MAX_TARGETS];
 };
@@ -90,11 +118,120 @@ static bool hvt_is_session_event(struct perf_event *event)
 	return FIELD_GET(HVT_CFG_TYPE, event->attr.config) == HVTRACE_TYPE_SESSION;
 }
 
-/* Queue the work on the session's CPU, or on any CPU if that one is offline. */
+static int hvt_errno(long rc)
+{
+	switch (rc) {
+	case H_SUCCESS:
+		return 0;
+	case H_BUSY:
+	case H_STATE:
+		return -EBUSY;
+	case H_AUTHORITY:
+		return -EPERM;
+	case H_FUNCTION:
+	case H_NOT_AVAILABLE:
+		return -EOPNOTSUPP;
+	case H_NO_MEM:
+	case H_RESOURCE:
+		return -ENOMEM;
+	case H_PARAMETER:
+	case H_P9 ... H_P2:	/* argument n of the hcall was refused */
+		return -EINVAL;
+	default:
+		return H_IS_LONG_BUSY(rc) ? -EBUSY : -EIO;
+	}
+}
+
+/*
+ * One H_HTM operation on a target, tried again while the hypervisor says it
+ * is busy, until HVT_BUSY_MAX_MS of real time have gone by. Every operation of
+ * a session carries the same flags, as htmdump does. May sleep.
+ */
+static long hvt_hcall(struct hvt_target *t, unsigned long op, unsigned long p1,
+		      unsigned long p2, unsigned long p3)
+{
+	struct hvt_session *ses = t->ses;
+	unsigned long flags = ses->nowrap ? H_HTM_FLAGS_NOWRAP : 0;
+	unsigned long deadline = jiffies + msecs_to_jiffies(HVT_BUSY_MAX_MS);
+	unsigned int ms;
+	long rc;
+
+	for (;;) {
+		rc = htm_hcall_wrapper(flags, t->node, t->chip, t->core, t->type,
+				       op, p1, p2, p3);
+		if (rc == H_BUSY)
+			ms = 1;
+		else if (H_IS_LONG_BUSY(rc))
+			ms = get_longbusy_msecs(rc);
+		else
+			return rc;
+		if (time_after_eq(jiffies, deadline))
+			return rc;
+		ms = min(ms, jiffies_to_msecs(deadline - jiffies));
+		msleep(ms);
+	}
+}
+
+static long hvt_configure(struct hvt_target *t)
+{
+	/*
+	 * As htmdump: with no flags, mask and value 0 select the default
+	 * mode; with flags set (nowrap), -1 does.
+	 */
+	unsigned long mode = t->ses->nowrap ? -1UL : 0;
+
+	return hvt_hcall(t, H_HTM_OP_CONFIGURE, mode, mode, 0);
+}
+
+static void hvt_deconfigure(struct hvt_target *t)
+{
+	long rc;
+
+	if (!t->configured)
+		return;
+	t->configured = false;
+	rc = hvt_hcall(t, H_HTM_OP_DECONFIGURE, 0, 0, 0);
+	if (rc != H_SUCCESS)
+		pr_warn("target %u/%u/%u/%u: deconfigure failed, rc %ld\n",
+			t->type, t->node, t->chip, t->core, rc);
+}
+
+/* Record the first failure of a target; later ones only reach the log. */
+static void hvt_fail(struct hvt_target *t, u32 status, const char *op, long rc)
+{
+	if (t->status == HVTRACE_ST_OK) {
+		t->status = status;
+		t->rc = rc;
+	}
+	pr_err("target %u/%u/%u/%u: %s failed, rc %ld\n",
+	       t->type, t->node, t->chip, t->core, op, rc);
+}
+
+static void hvt_stop_target(struct hvt_target *t)
+{
+	long rc;
+
+	if (!t->started || t->stopped)
+		return;
+	t->stopped = true;
+	rc = hvt_hcall(t, H_HTM_OP_STOP, 0, 0, 0);
+	if (rc != H_SUCCESS)
+		hvt_fail(t, HVTRACE_ST_NOT_TRACED, "stop", rc);
+}
+
+/*
+ * Queue the work on the session's CPU. If that CPU is already offline, the work
+ * runs elsewhere.
+ */
 static void hvt_queue_on(int cpu, unsigned long delay)
 {
 	mod_delayed_work_on(cpu_online(cpu) ? cpu : WORK_CPU_UNBOUND,
 			    system_percpu_wq, &hvt_work, delay);
+}
+
+static void hvt_queue(struct hvt_session *ses, unsigned long delay)
+{
+	hvt_queue_on(ses->cpu, delay);
 }
 
 /* irq_work: may not sleep. */
@@ -117,6 +254,34 @@ static void hvt_kick(void)
 	irq_work_queue(&hvt_kick_work);
 }
 
+/* Disabled, gone, or unable to run: being scheduled out only makes it INACTIVE. */
+static bool hvt_off(struct perf_event *event)
+{
+	return !event || READ_ONCE(event->state) < PERF_EVENT_STATE_INACTIVE;
+}
+
+static bool hvt_sink_off(struct hvt_session *ses)
+{
+	unsigned long flags;
+	bool off;
+
+	spin_lock_irqsave(&hvt_lock, flags);
+	off = hvt_off(ses->sink);
+	spin_unlock_irqrestore(&hvt_lock, flags);
+	return off;
+}
+
+static bool hvt_sink_running(struct hvt_session *ses)
+{
+	unsigned long flags;
+	bool running;
+
+	raw_spin_lock_irqsave(&ses->aux_lock, flags);
+	running = ses->sink_running;
+	raw_spin_unlock_irqrestore(&ses->aux_lock, flags);
+	return running;
+}
+
 static bool hvt_all_gone(struct hvt_session *ses)
 {
 	unsigned long flags;
@@ -128,21 +293,107 @@ static bool hvt_all_gone(struct hvt_session *ses)
 	return gone;
 }
 
-/* With hvt_mutex held, and no event of the session left. */
+static void hvt_start_all(struct hvt_session *ses)
+{
+	long rc;
+	int i;
+
+	for (i = 0; i < ses->nr; i++) {
+		struct hvt_target *t = &ses->t[i];
+
+		rc = hvt_hcall(t, H_HTM_OP_START, 0, 0, 0);
+		if (rc == H_SUCCESS)
+			t->started = true;
+		else
+			hvt_fail(t, HVTRACE_ST_NOT_TRACED, "start", rc);
+	}
+	ses->deadline = jiffies + msecs_to_jiffies(ses->duration_ms);
+}
+
+/* Stop each target whose event is off, or all of them; true once none is tracing. */
+static bool hvt_stop_targets(struct hvt_session *ses, bool all)
+{
+	bool tracing = false;
+	unsigned long flags;
+	int i;
+
+	for (i = 0; i < ses->nr; i++) {
+		struct hvt_target *t = &ses->t[i];
+		bool off;
+
+		spin_lock_irqsave(&hvt_lock, flags);
+		off = all || hvt_off(t->event);
+		spin_unlock_irqrestore(&hvt_lock, flags);
+		if (off)
+			hvt_stop_target(t);
+		else if (t->started && !t->stopped)
+			tracing = true;
+	}
+	return !tracing;
+}
+
+static void hvt_abort(struct hvt_session *ses, const char *why)
+{
+	pr_warn("session aborted: %s; the trace is lost\n", why);
+	hvt_stop_targets(ses, true);
+	ses->phase = HVT_DONE;
+}
+
+/* With hvt_mutex held, and no event of the session left: give everything back. */
 static void hvt_session_free(struct hvt_session *ses)
 {
 	unsigned long flags;
+	int i;
 
+	for (i = 0; i < ses->nr; i++) {
+		hvt_stop_target(&ses->t[i]);
+		hvt_deconfigure(&ses->t[i]);
+	}
 	spin_lock_irqsave(&hvt_lock, flags);
 	hvt_ses = NULL;
 	spin_unlock_irqrestore(&hvt_lock, flags);
 	kvfree(ses);
 }
 
-/* A session is freed once every event of it is closed. */
+static unsigned long hvt_poll_delay(struct hvt_session *ses)
+{
+	unsigned long poll = msecs_to_jiffies(HVT_POLL_MS);
+	long left;
+
+	if (!ses->duration_ms)
+		return poll;
+	left = (long)(ses->deadline - jiffies);
+	return clamp_t(long, left, 1, poll);
+}
+
+/* open -> tracing -> done; the session is freed once every event is closed */
 static void hvt_step(struct hvt_session *ses)
 {
-	if (hvt_all_gone(ses))
+	switch (ses->phase) {
+	case HVT_OPEN:
+		if (hvt_all_gone(ses))
+			break;
+		if (!hvt_sink_running(ses))
+			return;		/* pmu::start() kicks us */
+		hvt_start_all(ses);
+		ses->phase = HVT_TRACING;
+		fallthrough;
+	case HVT_TRACING:
+		if (hvt_sink_off(ses)) {
+			hvt_abort(ses, "the session event was disabled while tracing");
+			break;
+		}
+		if (!hvt_stop_targets(ses, ses->duration_ms &&
+				      time_after_eq(jiffies, ses->deadline))) {
+			hvt_queue(ses, hvt_poll_delay(ses));
+			return;
+		}
+		ses->phase = HVT_DONE;	/* the traces are not saved yet */
+		break;
+	case HVT_DONE:
+		break;
+	}
+	if ((ses->phase == HVT_DONE || ses->phase == HVT_OPEN) && hvt_all_gone(ses))
 		hvt_session_free(ses);
 }
 
@@ -192,7 +443,11 @@ static int hvt_session_init(struct perf_event *event)
 	if (!ses)
 		return -ENOMEM;
 
+	raw_spin_lock_init(&ses->aux_lock);
 	ses->cpu = event->cpu;
+	ses->duration_ms = cfg1 & HVTRACE_CONFIG1_DURATION_MASK;
+	ses->nowrap = !!(cfg1 & HVTRACE_CONFIG1_NOWRAP);
+	ses->phase = HVT_OPEN;
 	ses->sink = event;
 	ses->nr_events = 1;
 
@@ -224,6 +479,7 @@ static int hvt_target_init(struct perf_event *event, u16 type)
 	struct hvt_target *t;
 	unsigned long flags;
 	int i, err = 0;
+	long rc;
 
 	if (event->group_leader == event ||
 	    event->group_leader->pmu != event->pmu)
@@ -235,8 +491,9 @@ static int hvt_target_init(struct perf_event *event, u16 type)
 
 	mutex_lock(&hvt_mutex);
 	ses = hvt_ses;
-	if (!ses || event->group_leader != READ_ONCE(ses->sink)) {
-		err = -EBUSY;		/* not a member of the open session's group */
+	if (!ses || ses->phase != HVT_OPEN ||
+	    event->group_leader != READ_ONCE(ses->sink)) {
+		err = -EBUSY;		/* targets join before the group is enabled */
 		goto out;
 	}
 	if (ses->nr == HVT_MAX_TARGETS) {
@@ -257,6 +514,14 @@ static int hvt_target_init(struct perf_event *event, u16 type)
 			goto out;
 		}
 	}
+	rc = hvt_configure(t);
+	if (rc != H_SUCCESS) {
+		pr_debug("target %u/%u/%u/%u: configure failed, rc %ld\n",
+			 t->type, t->node, t->chip, t->core, rc);
+		err = hvt_errno(rc);
+		goto out;
+	}
+	t->configured = true;
 	spin_lock_irqsave(&hvt_lock, flags);
 	t->event = event;
 	ses->nr_events++;
@@ -299,16 +564,37 @@ static int hvt_event_init(struct perf_event *event)
 
 static void hvt_event_start(struct perf_event *event, int flags)
 {
+	unsigned long irqflags;
+
 	event->hw.state = 0;
+	if (hvt_is_session_event(event)) {
+		struct hvt_session *ses = event->pmu_private;
+
+		raw_spin_lock_irqsave(&ses->aux_lock, irqflags);
+		ses->sink_running = true;
+		raw_spin_unlock_irqrestore(&ses->aux_lock, irqflags);
+	}
 	hvt_kick();
 }
 
-/* Only takes note: an event that is merely scheduled out is not disabled. */
+/*
+ * Only takes note: the trace goes on while an event is merely scheduled out.
+ * For the session event, that is what sink_running records, under aux_lock.
+ */
 static void hvt_event_stop(struct perf_event *event, int flags)
 {
+	unsigned long irqflags;
+
 	if (event->hw.state & PERF_HES_STOPPED)
 		return;
 	event->hw.state = PERF_HES_STOPPED | PERF_HES_UPTODATE;
+	if (hvt_is_session_event(event)) {
+		struct hvt_session *ses = event->pmu_private;
+
+		raw_spin_lock_irqsave(&ses->aux_lock, irqflags);
+		ses->sink_running = false;
+		raw_spin_unlock_irqrestore(&ses->aux_lock, irqflags);
+	}
 	hvt_kick();
 }
 
