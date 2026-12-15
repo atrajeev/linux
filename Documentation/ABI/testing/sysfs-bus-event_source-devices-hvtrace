@@ -1,0 +1,43 @@
+What:		/sys/bus/event_source/devices/hvtrace/format
+Date:		December 2026
+Contact:	Linux on PowerPC Developer List <linuxppc-dev@lists.ozlabs.org>
+Description:	Read-only. Describes the bits of perf_event_attr.config and
+		config1 that the hvtrace PMU uses. The PMU saves the hardware
+		trace (HTM) of the targets into the AUX area of a perf
+		event.
+
+		Each file in this directory describes one term::
+
+		  htm_type         config:0-7
+		                   0: the session event, 1: a nest target
+		                   (node, chip), 2: a core target (node,
+		                   chip, core)
+		  nodeindex        config:8-23
+		  nodalchipindex   config:24-39
+		  coreindexonchip  config:40-55, core targets only
+		  duration_ms      config1:0-31, session event only. Stop
+		                   tracing this long after the start; 0 means
+		                   no limit.
+		  nowrap           config1:32, session event only. Configure
+		                   the targets so that the trace does not wrap.
+
+		A session is an event group. Every event is opened on the CPU
+		in cpumask, with no task, by a caller that passes
+		perfmon_capable(). The leader is the session event, which names
+		no target and owns the AUX area. Each other event is a member
+		of that group, names one target, and is opened before the group
+		is first enabled. Only one session can exist at a time.
+
+		A target is traced from the moment the group is first scheduled
+		in until its event is disabled, or until duration_ms is over.
+		Then the traces are dumped into the AUX area of the session
+		event, which has to stay enabled until the SESSION_END record
+		has been read. The AUX data is a stream of records, described
+		by struct hvtrace_rec in <asm/hvtrace.h>.
+
+What:		/sys/bus/event_source/devices/hvtrace/cpumask
+Date:		December 2026
+Contact:	Linux on PowerPC Developer List <linuxppc-dev@lists.ozlabs.org>
+Description:	Read-only. The CPU on which hvtrace events have to be opened.
+		If that CPU goes offline, another online CPU is named here, and
+		a session that was running on it is aborted.
