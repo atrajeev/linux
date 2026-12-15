@@ -670,16 +670,20 @@ static int record__pushfn(struct mmap *map, void *to, void *bf, size_t size)
 
 static volatile sig_atomic_t signr = -1;
 static volatile sig_atomic_t child_finished;
+/* signals and control "stop" commands, other than the workload's exit */
+static volatile sig_atomic_t stop_requests;
 #ifdef HAVE_EVENTFD_SUPPORT
 static volatile sig_atomic_t done_fd = -1;
 #endif
 
 static void sig_handler(int sig)
 {
-	if (sig == SIGCHLD)
+	if (sig == SIGCHLD) {
 		child_finished = 1;
-	else
+	} else {
 		signr = sig;
+		stop_requests++;
+	}
 
 	done = 1;
 #ifdef HAVE_EVENTFD_SUPPORT
@@ -754,6 +758,8 @@ static int record__process_auxtrace(const struct perf_tool *tool,
 		record__write(rec, map, data2, len2);
 	record__write(rec, map, &pad, padding);
 
+	auxtrace_record__aux_saved(rec->itr, map->core.cpu.cpu, data1, len1);
+	auxtrace_record__aux_saved(rec->itr, map->core.cpu.cpu, data2, len2);
 	return 0;
 }
 
@@ -2464,6 +2470,9 @@ static int __cmd_record(struct record *rec, int argc, const char **argv)
 	struct perf_data *data = &rec->data;
 	struct perf_session *session;
 	bool disabled = false, draining = false;
+	bool aux_draining = false, aux_stopped = false;
+	bool aux_failed = false, aux_early = false;
+	sig_atomic_t stops_seen = 0;
 	int fd;
 	float ratio = 0;
 	enum evlist_ctl_cmd cmd = EVLIST_CTL_CMD_UNSUPPORTED;
@@ -2826,9 +2835,29 @@ static int __cmd_record(struct record *rec, int argc, const char **argv)
 		}
 
 		if (hits == thread->samples) {
-			if (done || draining)
+			if ((done || draining) && !aux_draining)
 				break;
-			err = fdarray__poll(&thread->pollfd, -1);
+#ifdef HAVE_EVENTFD_SUPPORT
+			/*
+			 * A signal made sig_handler() write to done_fd, which
+			 * keeps it readable until it is read. Normally perf
+			 * leaves the loop then, but while the PMU saves it stays
+			 * in it, and the poll below would return at once every
+			 * time. Read done_fd to clear it, so that poll sleeps.
+			 */
+			if (aux_draining && done_fd >= 0) {
+				u64 cnt;
+
+				if (read(done_fd, &cnt, sizeof(cnt)) < 0 && errno != EAGAIN)
+					pr_debug("Failed to read done_fd: %d\n", errno);
+			}
+#endif
+			/*
+			 * While the PMU saves its data, wake up at least every
+			 * 100 ms, so that drain_status() and its time limit are
+			 * checked even if nothing makes poll return.
+			 */
+			err = fdarray__poll(&thread->pollfd, aux_draining ? 100 : -1);
 			/*
 			 * Propagate error, only if there's any. Ignore positive
 			 * number of returned events and interrupt error.
@@ -2854,6 +2883,7 @@ static int __cmd_record(struct record *rec, int argc, const char **argv)
 				break;
 			case EVLIST_CTL_CMD_STOP:
 				done = 1;
+				stop_requests++;
 				break;
 			case EVLIST_CTL_CMD_ACK:
 			case EVLIST_CTL_CMD_UNSUPPORTED:
@@ -2874,12 +2904,53 @@ static int __cmd_record(struct record *rec, int argc, const char **argv)
 			done = 1;
 		}
 
+		if (aux_draining) {
+			enum auxtrace_drain st = auxtrace_record__drain_status(rec->itr);
+
+			if (st == AUXTRACE_DRAIN_PENDING &&
+			    (stop_requests != stops_seen || draining)) {
+				pr_warning("Stopped before the AUX area data was all saved: it is incomplete\n");
+				st = AUXTRACE_DRAIN_FAILED;
+			}
+			if (st == AUXTRACE_DRAIN_FAILED)
+				aux_failed = true;
+			if (st != AUXTRACE_DRAIN_PENDING)
+				aux_draining = false;
+		} else if (!done) {
+			enum auxtrace_drain st = auxtrace_record__drain_status(rec->itr);
+
+			if (st == AUXTRACE_DRAIN_DONE) {
+				/* the PMU has delivered all it had; a workload is stopped below */
+				done = 1;
+				aux_early = true;
+			} else if (st == AUXTRACE_DRAIN_FAILED) {
+				aux_failed = true;
+				done = 1;
+			}
+		}
+
+		/*
+		 * A PMU that writes its data once its trace has ended keeps its
+		 * AUX area event enabled while perf saves that data.
+		 */
+		if (done && !aux_stopped && !target__none(&opts->target)) {
+			aux_stopped = true;
+			err = auxtrace_record__stop_trace(rec->itr);
+			if (err > 0) {
+				aux_draining = true;
+				stops_seen = stop_requests;
+			} else if (err < 0) {
+				pr_warning("AUX area tracing could not be stopped: %d\n", err);
+			}
+			err = 0;
+		}
+
 		/*
 		 * When perf is starting the traced process, at the end events
 		 * die with the process and we wait for that. Thus no need to
 		 * disable events in this case.
 		 */
-		if (done && !disabled && !target__none(&opts->target)) {
+		if (done && !disabled && !aux_draining && !target__none(&opts->target)) {
 			trigger_off(&auxtrace_snapshot_trigger);
 			evlist__disable(rec->evlist);
 			disabled = true;
@@ -2938,9 +3009,12 @@ out_free_threads:
 
 	if (forks) {
 		int exit_status;
+		bool killed = false;
 
-		if (!child_finished)
+		if (!child_finished) {
 			kill(evlist__workload_pid(rec->evlist), SIGTERM);
+			killed = true;
+		}
 
 		wait(&exit_status);
 
@@ -2948,10 +3022,16 @@ out_free_threads:
 			status = err;
 		else if (WIFEXITED(exit_status))
 			status = WEXITSTATUS(exit_status);
-		else if (WIFSIGNALED(exit_status))
+		else if (WIFSIGNALED(exit_status) &&
+			 !((aux_early || aux_failed) && killed &&
+			   WTERMSIG(exit_status) == SIGTERM))
 			signr = WTERMSIG(exit_status);
 	} else
 		status = err;
+
+	/* the PMU gave up, or perf stopped before it had delivered everything */
+	if (aux_failed && !status)
+		status = -1;
 
 	if (rec->off_cpu)
 		rec->bytes_written += off_cpu_write(rec->session);
