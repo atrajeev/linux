@@ -18,8 +18,13 @@ enum {
 
 union perf_event;
 struct perf_session;
+struct evlist;
+struct auxtrace_record;
 
 int hvtrace_process_auxtrace_info(union perf_event *event,
 				  struct perf_session *session);
+
+/* arch/powerpc: the record side */
+struct auxtrace_record *hvtrace_recording_init(struct evlist *evlist, int *err);
 
 #endif /* __PERF_HVTRACE_H */

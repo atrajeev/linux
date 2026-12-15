@@ -12,6 +12,7 @@
 #include "../../util/debug.h"
 #include "../../util/auxtrace.h"
 #include "../../util/powerpc-vpadtl.h"
+#include "../../util/hvtrace.h"
 #include "../../util/record.h"
 #include <internal/lib.h> // page_size
 
@@ -76,6 +77,10 @@ struct auxtrace_record *auxtrace_record__init(struct evlist *evlist,
 	 * will set appropriate return code to err.
 	 */
 	*err = 0;
+
+	aux = hvtrace_recording_init(evlist, err);
+	if (aux || *err)
+		return aux;
 
 	evlist__for_each_entry(evlist, pos) {
 		if (strstarts(pos->name, "vpa_dtl")) {
