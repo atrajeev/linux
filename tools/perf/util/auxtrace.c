@@ -648,6 +648,27 @@ u64 auxtrace_record__reference(struct auxtrace_record *itr)
 	return 0;
 }
 
+int auxtrace_record__stop_trace(struct auxtrace_record *itr)
+{
+	if (itr && itr->stop_trace)
+		return itr->stop_trace(itr);
+	return 0;
+}
+
+void auxtrace_record__aux_saved(struct auxtrace_record *itr, int cpu,
+				const void *data, size_t len)
+{
+	if (itr && itr->aux_saved && len)
+		itr->aux_saved(itr, cpu, data, len);
+}
+
+enum auxtrace_drain auxtrace_record__drain_status(struct auxtrace_record *itr)
+{
+	if (itr && itr->drain_status)
+		return itr->drain_status(itr);
+	return AUXTRACE_DRAIN_NONE;
+}
+
 int auxtrace_parse_snapshot_options(struct auxtrace_record *itr,
 				    struct record_opts *opts, const char *str)
 {

@@ -373,6 +373,20 @@ struct auxtrace_mmap_params {
 };
 
 /**
+ * enum auxtrace_drain - whether data still owed by the PMU has been saved
+ * @AUXTRACE_DRAIN_NONE: the PMU owes nothing after it is told to stop
+ * @AUXTRACE_DRAIN_PENDING: data is still to come
+ * @AUXTRACE_DRAIN_DONE: everything has been saved
+ * @AUXTRACE_DRAIN_FAILED: the rest will not come; the PMU said why
+ */
+enum auxtrace_drain {
+	AUXTRACE_DRAIN_NONE,
+	AUXTRACE_DRAIN_PENDING,
+	AUXTRACE_DRAIN_DONE,
+	AUXTRACE_DRAIN_FAILED,
+};
+
+/**
  * struct auxtrace_record - callbacks for recording AUX area data.
  * @recording_options: validate and process recording options
  * @info_priv_size: return the size of the private data in auxtrace_info_event
@@ -384,6 +398,19 @@ struct auxtrace_mmap_params {
  * @parse_snapshot_options: parse snapshot options
  * @reference: provide a 64-bit reference number for auxtrace_event
  * @read_finish: called after reading from an auxtrace mmap
+ * @stop_trace: for a PMU that writes its data once the trace has ended: end
+ *              the trace without disabling the AUX area event. Return 1 if
+ *              data is still to come, 0 if not, or a negative error. perf
+ *              record then keeps saving until @drain_status says DONE or
+ *              FAILED, or until it is told to stop again. Only called when
+ *              a target is given (-a, -C, -p or -t), not for a workload
+ *              that perf forks without one
+ * @aux_saved: called with each piece of AUX area data after perf has written
+ *             it to the output, so the PMU can tell how far it got
+ * @drain_status: whether all the data owed has been saved. Also asked before
+ *                any stop: DONE then ends a recording that has no workload.
+ *                A PMU sets @stop_trace, @aux_saved and @drain_status
+ *                together.
  * @alignment: alignment (if any) for AUX area data
  * @default_aux_sample_size: default sample size for --aux sample option
  * @pmu: associated pmu
@@ -410,6 +437,10 @@ struct auxtrace_record {
 				      const char *str);
 	u64 (*reference)(struct auxtrace_record *itr);
 	int (*read_finish)(struct auxtrace_record *itr, int idx);
+	int (*stop_trace)(struct auxtrace_record *itr);
+	void (*aux_saved)(struct auxtrace_record *itr, int cpu, const void *data,
+			  size_t len);
+	enum auxtrace_drain (*drain_status)(struct auxtrace_record *itr);
 	unsigned int alignment;
 	unsigned int default_aux_sample_size;
 	struct evlist *evlist;
@@ -596,6 +627,10 @@ int auxtrace_record__find_snapshot(struct auxtrace_record *itr, int idx,
 				   struct auxtrace_mmap *mm,
 				   unsigned char *data, u64 *head, u64 *old);
 u64 auxtrace_record__reference(struct auxtrace_record *itr);
+int auxtrace_record__stop_trace(struct auxtrace_record *itr);
+void auxtrace_record__aux_saved(struct auxtrace_record *itr, int cpu,
+				const void *data, size_t len);
+enum auxtrace_drain auxtrace_record__drain_status(struct auxtrace_record *itr);
 int auxtrace_record__read_finish(struct auxtrace_record *itr, int idx);
 
 int auxtrace_index__auxtrace_event(struct list_head *head, union perf_event *event,
