@@ -7,47 +7,58 @@
  * and only after tracing has stopped. A perf PMU writes AUX data only while
  * its event is enabled, so the PMU works in two parts:
  *
- *   perf_event_open(session event)      group leader
+ *   perf_event_open(session event)      group leader, owns the AUX area
  *   perf_event_open(target event) x N   group members; CONFIGURE each
  *   enable the group                    START every target
  *   ... workload ...
  *   disable a target event              STOP that target
- *   close all events                    DECONFIGURE what is left
+ *   (session event stays enabled)       DUMP each target into the AUX area,
+ *                                       then DECONFIGURE it
+ *   read the AUX area up to SESSION_END
+ *   close all events
  *
- * The traces are not dumped yet: that comes with the AUX stream.
+ * The record format of the AUX area is in <asm/hvtrace.h>.
  *
- * All hcalls are done by one work item, queued on the CPU of the session
- * event. The PMU callbacks only note what happened and kick that work through
- * an irq_work.
+ * All hcalls and all AUX copying are done by one work item, queued on the
+ * CPU of the session event. The PMU callbacks only note what happened and
+ * kick that work through an irq_work.
  *
  * Locking, outermost first:
  *
- *   hvt_mutex   the session pointer, and the session's phase, deadline and
- *               target table. Held by the work for a step, and by
- *               event_init() for a target.
+ *   hvt_mutex   the session pointer, and the session's phase, deadline,
+ *               target table and drain state. Held by the work for a step,
+ *               and by event_init() for a target.
  *   hvt_lock    hvt_ses (with hvt_mutex for writing), session::sink,
  *               session::nr_events and hvt_target::event. A spinlock, so
  *               it can be taken from event->destroy.
- *   aux_lock    session::sink_running.
+ *   aux_lock    session::sink_running, and every AUX transaction, against
+ *               pmu::stop() of the session event.
  */
 #define pr_fmt(fmt) "hvtrace: " fmt
 
 #include <linux/bitfield.h>
+#include <linux/bug.h>
 #include <linux/capability.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/gfp.h>
 #include <linux/irq_work.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/perf_event.h>
+#include <linux/random.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 
+#include <asm/barrier.h>
 #include <asm/firmware.h>
 #include <asm/hvcall.h>
 #include <asm/hvtrace.h>
@@ -55,8 +66,10 @@
 #include <asm/plpar_wrappers.h>
 
 #define HVT_MAX_TARGETS		256
+#define HVT_SLICE		SZ_256K	/* most that one AUX transaction copies */
 #define HVT_POLL_MS		20	/* how often target events are looked at */
 #define HVT_BUSY_MAX_MS		30000	/* give up on an hcall busy this long */
+#define HVT_MIN_AUX_PAGES	4
 
 #define HVT_CFG_TYPE		GENMASK_ULL(7, 0)
 #define HVT_CFG_NODE		GENMASK_ULL(23, 8)
@@ -64,26 +77,46 @@
 #define HVT_CFG_CORE		GENMASK_ULL(55, 40)
 #define HVT_CFG_MASK		GENMASK_ULL(55, 0)
 
+static unsigned int chunk_kb = 1024;
+module_param(chunk_kb, uint, 0444);
+MODULE_PARM_DESC(chunk_kb, "Largest dump call in KB; smaller if refused (default 1024)");
+
+static unsigned int max_trace_mb = 16384;
+module_param(max_trace_mb, uint, 0644);
+MODULE_PARM_DESC(max_trace_mb,
+		 "Fail a target whose dump goes past this, if its buffer size is not known (default 16384)");
+
 struct hvt_session;
 
 struct hvt_target {
 	struct hvt_session	*ses;
 	struct perf_event	*event;		/* NULL once destroyed; hvt_lock */
 	u16			type, node, chip, core;
-	bool			configured, started, stopped;
+	bool			configured, started, stopped, complete;
 	u32			status;		/* enum hvtrace_status of its END */
 	long			rc;
+	u64			offset;		/* bytes dumped so far */
+	u64			hw_size;	/* its trace buffer; 0 if unknown */
+	u32			records;
 };
 
 enum hvt_phase {
 	HVT_OPEN,	/* session event open, targets being added */
 	HVT_TRACING,	/* targets started */
-	HVT_DONE,	/* the traces have ended, or the session was aborted */
+	HVT_DRAIN,	/* every target stopped; dumping into the AUX area */
+	HVT_DONE,	/* SESSION_END written, or the session was aborted */
+};
+
+/* The AUX area as handed to setup_aux(). */
+struct hvt_aux {
+	void		**pages;
+	int		nr_pages;
 };
 
 struct hvt_session {
 	/* fixed once the session is published */
 	int			cpu;
+	u64			ses_id;
 	u32			duration_ms;
 	bool			nowrap;
 	raw_spinlock_t		aux_lock;
@@ -97,9 +130,21 @@ struct hvt_session {
 
 	/* hvt_mutex */
 	enum hvt_phase		phase;
+	bool			no_aux;		/* begin() found no AUX area */
 	unsigned long		deadline;
 	int			nr;
 	struct hvt_target	t[HVT_MAX_TARGETS];
+
+	/* the drain */
+	void			*bounce;
+	size_t			bounce_size, req;
+	int			cur;		/* target being dumped */
+	struct hvtrace_rec	rec;		/* the header to write next */
+	bool			rec_pending;
+	size_t			have, used;	/* payload in bounce; copied */
+	bool			final;		/* rec is SESSION_END */
+	u32			seq;
+	u64			total;
 };
 
 static DEFINE_MUTEX(hvt_mutex);
@@ -220,8 +265,239 @@ static void hvt_stop_target(struct hvt_target *t)
 }
 
 /*
+ * The size of the hardware trace buffer of a target: byte 1 of the page that
+ * H_HTM STATUS returns is the power of two of it. 0 if that cannot be told.
+ */
+static u64 hvt_buf_size(struct hvt_target *t)
+{
+	u8 *buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	u64 size = 0;
+	long rc;
+
+	if (!buf)
+		return 0;
+	rc = hvt_hcall(t, H_HTM_OP_STATUS, virt_to_phys(buf), PAGE_SIZE, 0);
+	if ((rc == H_SUCCESS || rc == H_PARTIAL) && buf[1] && buf[1] < 64)
+		size = 1ULL << buf[1];
+	kfree(buf);
+	return size;
+}
+
+/* Did the hypervisor refuse the size of the dump call? The size is argument 5. */
+static bool hvt_size_refused(long rc)
+{
+	return rc == H_PARAMETER || rc == H_P5;
+}
+
+/*
+ * Dump the next chunk of a target into the bounce buffer. If the size is
+ * refused, halve it, down to one page. The size is kept for the next call
+ * only if the call worked.
+ */
+static long hvt_dump(struct hvt_session *ses, struct hvt_target *t, size_t *len)
+{
+	size_t req = ses->req;
+	long rc;
+
+	for (;;) {
+		/* the hcall does not say how much it wrote: leave no stale bytes */
+		memset(ses->bounce, 0, req);
+		rc = hvt_hcall(t, H_HTM_OP_DUMP_DATA, virt_to_phys(ses->bounce),
+			       req, t->offset);
+		if (!hvt_size_refused(rc) || req <= PAGE_SIZE)
+			break;
+		req >>= 1;
+	}
+	if (rc == H_SUCCESS || rc == H_PARTIAL)
+		ses->req = req;
+	*len = req;
+	return rc;
+}
+
+static u32 hvt_crc(const void *p, size_t len)
+{
+	return ~crc32c(~0U, p, len);
+}
+
+/* Start a record in ses->rec; the header is finished by hvt_rec_seal(). */
+static void hvt_rec_begin(struct hvt_session *ses, u16 type, struct hvt_target *t)
+{
+	struct hvtrace_rec *r = &ses->rec;
+
+	memset(r, 0, sizeof(*r));
+	r->magic = HVTRACE_MAGIC;
+	r->type = type;
+	r->version = HVTRACE_VERSION;
+	r->session = ses->ses_id;
+	r->seq = ses->seq++;
+	r->nr_targets = ses->nr;
+	if (t) {
+		r->index = t - ses->t;
+		r->htm_type = t->type;
+		r->nodeindex = t->node;
+		r->nodalchipindex = t->chip;
+		r->coreindexonchip = t->core;
+	} else {
+		r->index = ses->nr;
+	}
+	ses->have = 0;
+	ses->used = 0;
+}
+
+static void hvt_rec_seal(struct hvt_session *ses)
+{
+	ses->rec.hdr_crc = hvt_crc(&ses->rec, offsetof(struct hvtrace_rec, hdr_crc));
+	ses->rec_pending = true;
+}
+
+static void hvt_make_session_end(struct hvt_session *ses)
+{
+	u32 status = HVTRACE_ST_OK;
+	int i;
+
+	for (i = 0; i < ses->nr; i++)
+		if (ses->t[i].status != HVTRACE_ST_OK)
+			status = HVTRACE_ST_SOME_FAILED;
+	hvt_rec_begin(ses, HVTRACE_REC_SESSION_END, NULL);
+	ses->rec.total = ses->total;
+	ses->rec.status = status;
+	ses->rec.records = ses->seq - 1;	/* the records before it */
+	hvt_rec_seal(ses);
+	ses->final = true;
+}
+
+static void hvt_make_end(struct hvt_session *ses, struct hvt_target *t)
+{
+	hvt_rec_begin(ses, HVTRACE_REC_END, t);
+	ses->rec.rc = t->rc;
+	ses->rec.total = t->offset;
+	ses->rec.status = t->status;
+	ses->rec.records = t->records;
+	hvt_rec_seal(ses);
+}
+
+/* Make the next record: a DATA chunk of the current target, its END, or SESSION_END. */
+static void hvt_next_record(struct hvt_session *ses)
+{
+	struct hvt_target *t;
+	size_t len;
+	u64 limit;
+	long rc;
+
+	if (ses->cur == ses->nr) {
+		hvt_make_session_end(ses);
+		return;
+	}
+
+	t = &ses->t[ses->cur];
+	if (t->status == HVTRACE_ST_OK && !t->complete) {
+		/* no more than its buffer holds; else the module parameter */
+		limit = t->hw_size ?: (u64)READ_ONCE(max_trace_mb) << 20;
+		if (t->offset >= limit) {
+			hvt_fail(t, HVTRACE_ST_DUMP_FAILED,
+				 "dump (past the size limit)", H_PARTIAL);
+		} else {
+			rc = hvt_dump(ses, t, &len);
+			if (rc == H_SUCCESS || rc == H_PARTIAL) {
+				hvt_rec_begin(ses, HVTRACE_REC_DATA, t);
+				ses->rec.offset = t->offset;
+				ses->rec.len = len;
+				ses->rec.payload_crc = hvt_crc(ses->bounce, len);
+				hvt_rec_seal(ses);
+				ses->have = len;
+				t->offset += len;
+				t->records++;
+				ses->total += len;
+				t->complete = rc == H_SUCCESS;
+				return;
+			}
+			hvt_fail(t, HVTRACE_ST_DUMP_FAILED, "dump", rc);
+		}
+	}
+
+	hvt_make_end(ses, t);
+	hvt_deconfigure(t);	/* its data is out: free the region now */
+	ses->cur++;
+}
+
+static void hvt_aux_copy(struct hvt_aux *aux, unsigned long pos, const void *src,
+			 size_t len)
+{
+	/* the core only maps a power of two number of pages */
+	unsigned long mask = ((unsigned long)aux->nr_pages << PAGE_SHIFT) - 1;
+	size_t step;
+
+	while (len) {
+		pos &= mask;
+		step = min_t(size_t, len, PAGE_SIZE - offset_in_page(pos));
+		memcpy(aux->pages[pos >> PAGE_SHIFT] + offset_in_page(pos), src, step);
+		pos += step;
+		src += step;
+		len -= step;
+	}
+}
+
+/*
+ * Copy the pending header, then up to one slice of payload, into the AUX area
+ * as one transaction. Returns the bytes copied; 0 if the ring has no room, the
+ * session event is not running, or this is not the session's CPU.
+ *
+ * The transaction runs under aux_lock with IRQs off, and sink_running is read
+ * under the same lock before perf_aux_output_begin(). pmu::stop() of the
+ * session event clears sink_running under that lock. So when stop() returns,
+ * no transaction is open and none can be begun, and stop() was held up by at
+ * most one slice. The dump hcall, which sleeps, is not in here.
+ */
+static size_t hvt_push(struct hvt_session *ses)
+{
+	struct perf_output_handle handle;
+	struct hvt_aux *aux;
+	unsigned long flags;
+	size_t room = 0, n = 0, m;
+
+	raw_spin_lock_irqsave(&ses->aux_lock, flags);
+	if (!ses->sink_running || smp_processor_id() != ses->cpu)
+		goto out;
+	/* sink_running means the session event is added: ses->sink is valid */
+	aux = perf_aux_output_begin(&handle, ses->sink);
+	ses->no_aux = !aux;
+	if (!aux)
+		goto out;
+	/*
+	 * begin() disables the event if it finds no room at all. Write only
+	 * while more than a page is free, and in units of one record, so that
+	 * never happens.
+	 */
+	if (handle.size > PAGE_SIZE)
+		room = round_down(handle.size - PAGE_SIZE, HVTRACE_REC_SIZE);
+	if (ses->rec_pending && room >= HVTRACE_REC_SIZE) {
+		hvt_aux_copy(aux, handle.head, &ses->rec, HVTRACE_REC_SIZE);
+		ses->rec_pending = false;
+		n = HVTRACE_REC_SIZE;
+		room -= n;
+	}
+	if (!ses->rec_pending && ses->used < ses->have) {
+		m = min3(ses->have - ses->used, (size_t)HVT_SLICE, room);
+		hvt_aux_copy(aux, handle.head + n, ses->bounce + ses->used, m);
+		ses->used += m;
+		n += m;
+	}
+	/*
+	 * perf_aux_output_end() makes the data visible to the reader, and
+	 * leaves it to the driver to have the stores done first. The core's
+	 * own barrier before the aux_head update would also order them, but
+	 * that is a side effect of posting PERF_RECORD_AUX, so be explicit.
+	 */
+	smp_wmb();
+	perf_aux_output_end(&handle, n);
+out:
+	raw_spin_unlock_irqrestore(&ses->aux_lock, flags);
+	return n;
+}
+
+/*
  * Queue the work on the session's CPU. If that CPU is already offline, the work
- * runs elsewhere.
+ * runs elsewhere; hvt_push() then copies nothing.
  */
 static void hvt_queue_on(int cpu, unsigned long delay)
 {
@@ -352,7 +628,41 @@ static void hvt_session_free(struct hvt_session *ses)
 	spin_lock_irqsave(&hvt_lock, flags);
 	hvt_ses = NULL;
 	spin_unlock_irqrestore(&hvt_lock, flags);
+	if (ses->bounce)
+		free_pages((unsigned long)ses->bounce, get_order(ses->bounce_size));
 	kvfree(ses);
+}
+
+static void hvt_drain(struct hvt_session *ses)
+{
+	for (;;) {
+		if (hvt_sink_off(ses)) {
+			hvt_abort(ses, "the session event was disabled before SESSION_END");
+			return;
+		}
+		if (ses->rec_pending || ses->used < ses->have) {
+			if (!hvt_push(ses)) {
+				/*
+				 * No room: perf reads the ring at the watermark.
+				 * Not running, or no AUX area mapped: look now
+				 * and then.
+				 */
+				hvt_queue(ses, hvt_sink_running(ses) && !ses->no_aux ?
+					  msecs_to_jiffies(1) :
+					  msecs_to_jiffies(HVT_POLL_MS));
+				return;
+			}
+			continue;
+		}
+		if (ses->final) {
+			ses->phase = HVT_DONE;
+			pr_info("session done: %d targets, %llu bytes\n",
+				ses->nr, ses->total);
+			return;
+		}
+		hvt_next_record(ses);
+		cond_resched();
+	}
 }
 
 static unsigned long hvt_poll_delay(struct hvt_session *ses)
@@ -366,7 +676,7 @@ static unsigned long hvt_poll_delay(struct hvt_session *ses)
 	return clamp_t(long, left, 1, poll);
 }
 
-/* open -> tracing -> done; the session is freed once every event is closed */
+/* open -> tracing -> drain -> done; the session is freed once every event is closed */
 static void hvt_step(struct hvt_session *ses)
 {
 	switch (ses->phase) {
@@ -388,7 +698,12 @@ static void hvt_step(struct hvt_session *ses)
 			hvt_queue(ses, hvt_poll_delay(ses));
 			return;
 		}
-		ses->phase = HVT_DONE;	/* the traces are not saved yet */
+		ses->phase = HVT_DRAIN;
+		ses->cur = 0;
+		ses->req = ses->bounce_size;
+		fallthrough;
+	case HVT_DRAIN:
+		hvt_drain(ses);
 		break;
 	case HVT_DONE:
 		break;
@@ -425,12 +740,30 @@ static void hvt_event_destroy(struct perf_event *event)
 	hvt_kick();
 }
 
+static void *hvt_alloc_bounce(size_t *size)
+{
+	unsigned int order = get_order(max_t(size_t, (size_t)chunk_kb << 10, PAGE_SIZE));
+	struct page *page;
+
+	order = min_t(unsigned int, order, MAX_PAGE_ORDER);
+	for (;;) {
+		page = alloc_pages(GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY, order);
+		if (page || !order)
+			break;
+		order--;
+	}
+	if (!page)
+		return NULL;
+	*size = PAGE_SIZE << order;
+	return page_address(page);
+}
+
 static int hvt_session_init(struct perf_event *event)
 {
 	u64 cfg1 = event->attr.config1;
 	struct hvt_session *ses;
 	unsigned long flags;
-	int err;
+	int err = -ENOMEM;
 
 	if (event->group_leader != event)
 		return -EINVAL;		/* the session event leads the group */
@@ -442,9 +775,13 @@ static int hvt_session_init(struct perf_event *event)
 	ses = kvzalloc_obj(*ses);
 	if (!ses)
 		return -ENOMEM;
+	ses->bounce = hvt_alloc_bounce(&ses->bounce_size);
+	if (!ses->bounce)
+		goto err_free;
 
 	raw_spin_lock_init(&ses->aux_lock);
 	ses->cpu = event->cpu;
+	ses->ses_id = get_random_u64();
 	ses->duration_ms = cfg1 & HVTRACE_CONFIG1_DURATION_MASK;
 	ses->nowrap = !!(cfg1 & HVTRACE_CONFIG1_NOWRAP);
 	ses->phase = HVT_OPEN;
@@ -468,6 +805,8 @@ static int hvt_session_init(struct perf_event *event)
 	return 0;
 
 err_free:
+	if (ses->bounce)
+		free_pages((unsigned long)ses->bounce, get_order(ses->bounce_size));
 	kvfree(ses);
 	return err;
 }
@@ -522,6 +861,7 @@ static int hvt_target_init(struct perf_event *event, u16 type)
 		goto out;
 	}
 	t->configured = true;
+	t->hw_size = hvt_buf_size(t);
 	spin_lock_irqsave(&hvt_lock, flags);
 	t->event = event;
 	ses->nr_events++;
@@ -579,7 +919,9 @@ static void hvt_event_start(struct perf_event *event, int flags)
 
 /*
  * Only takes note: the trace goes on while an event is merely scheduled out.
- * For the session event, that is what sink_running records, under aux_lock.
+ * For the session event, clearing sink_running under aux_lock is what makes
+ * sure that no AUX transaction is open on return: it waits for the copy in
+ * progress, if any, and hvt_push() will not begin another.
  */
 static void hvt_event_stop(struct perf_event *event, int flags)
 {
@@ -613,6 +955,27 @@ static void hvt_event_del(struct perf_event *event, int flags)
 
 static void hvt_event_read(struct perf_event *event)
 {
+}
+
+static void *hvt_setup_aux(struct perf_event *event, void **pages,
+			   int nr_pages, bool overwrite)
+{
+	struct hvt_aux *aux;
+
+	/* overwrite would lose records; a tiny ring never has a free page */
+	if (overwrite || nr_pages < HVT_MIN_AUX_PAGES)
+		return NULL;
+	aux = kzalloc_obj(*aux, GFP_KERNEL);
+	if (!aux)
+		return NULL;
+	aux->pages = pages;
+	aux->nr_pages = nr_pages;
+	return aux;
+}
+
+static void hvt_free_aux(void *aux)
+{
+	kfree(aux);
 }
 
 PMU_FORMAT_ATTR(htm_type, "config:0-7");
@@ -672,6 +1035,8 @@ static struct pmu hvt_pmu = {
 	.start		= hvt_event_start,
 	.stop		= hvt_event_stop,
 	.read		= hvt_event_read,
+	.setup_aux	= hvt_setup_aux,
+	.free_aux	= hvt_free_aux,
 };
 
 /* The CPU named in cpumask is going away: name another one. */
@@ -694,6 +1059,9 @@ static int hvt_cpu_online(unsigned int cpu)
 static int __init hvt_init(void)
 {
 	int ret;
+
+	BUILD_BUG_ON(sizeof(struct hvtrace_rec) != HVTRACE_REC_SIZE);
+	BUILD_BUG_ON(offsetof(struct hvtrace_rec, hdr_crc) != HVTRACE_REC_SIZE - 4);
 
 	if (!firmware_has_feature(FW_FEATURE_LPAR) || is_kvm_guest())
 		return -ENODEV;

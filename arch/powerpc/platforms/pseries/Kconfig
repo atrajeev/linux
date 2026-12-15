@@ -153,6 +153,7 @@ config HV_PERF_CTRS
 config HVTRACE_PMU
 	tristate "Hypervisor hardware trace (H_HTM) through perf"
 	depends on PERF_EVENTS && PPC_PSERIES
+	select CRC32
 	help
 	  A perf PMU, "hvtrace", that saves the hardware trace kept by the
 	  PowerVM hypervisor (H_HTM: nest and core targets) into the AUX area
