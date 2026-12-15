@@ -33,6 +33,10 @@
  *               it can be taken from event->destroy.
  *   aux_lock    session::sink_running, and every AUX transaction, against
  *               pmu::stop() of the session event.
+ *
+ * session::abort_req is set by the CPU hotplug callback under hvt_lock, which
+ * it takes only to find the session, never hvt_mutex. The work reads it with
+ * no lock.
  */
 #define pr_fmt(fmt) "hvtrace: " fmt
 
@@ -42,6 +46,7 @@
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
 #include <linux/crc32.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/gfp.h>
@@ -52,6 +57,7 @@
 #include <linux/mutex.h>
 #include <linux/perf_event.h>
 #include <linux/random.h>
+#include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
@@ -69,6 +75,7 @@
 #define HVT_SLICE		SZ_256K	/* most that one AUX transaction copies */
 #define HVT_POLL_MS		20	/* how often target events are looked at */
 #define HVT_BUSY_MAX_MS		30000	/* give up on an hcall busy this long */
+#define HVT_BUSY_STEP_MS	20	/* look at abort_req this often meanwhile */
 #define HVT_MIN_AUX_PAGES	4
 
 #define HVT_CFG_TYPE		GENMASK_ULL(7, 0)
@@ -107,6 +114,10 @@ enum hvt_phase {
 	HVT_DONE,	/* SESSION_END written, or the session was aborted */
 };
 
+static const char * const hvt_phase_name[] = {
+	"open", "tracing", "drain", "done",
+};
+
 /* The AUX area as handed to setup_aux(). */
 struct hvt_aux {
 	void		**pages;
@@ -121,6 +132,8 @@ struct hvt_session {
 	bool			nowrap;
 	raw_spinlock_t		aux_lock;
 
+	bool			abort_req;	/* CPU going away; set under hvt_lock */
+
 	/* hvt_lock */
 	struct perf_event	*sink;		/* the session event */
 	int			nr_events;	/* events not yet destroyed */
@@ -130,6 +143,7 @@ struct hvt_session {
 
 	/* hvt_mutex */
 	enum hvt_phase		phase;
+	bool			aborted;
 	bool			no_aux;		/* begin() found no AUX area */
 	unsigned long		deadline;
 	int			nr;
@@ -157,6 +171,7 @@ static struct delayed_work hvt_work;
 /* The CPU named in cpumask. Events open there; it moves if that CPU leaves. */
 static int hvt_carrier = -1;
 static enum cpuhp_state hvt_hp_state;
+static struct dentry *hvt_debugfs;
 
 static bool hvt_is_session_event(struct perf_event *event)
 {
@@ -187,10 +202,27 @@ static int hvt_errno(long rc)
 	}
 }
 
+/* Sleep for ms, in short steps. Returns false if the session was aborted. */
+static bool hvt_wait(struct hvt_session *ses, unsigned int ms, bool abortable)
+{
+	while (ms) {
+		unsigned int step = min_t(unsigned int, ms, HVT_BUSY_STEP_MS);
+
+		if (abortable && READ_ONCE(ses->abort_req))
+			return false;
+		msleep(step);
+		ms -= step;
+	}
+	return true;
+}
+
 /*
  * One H_HTM operation on a target, tried again while the hypervisor says it
  * is busy, until HVT_BUSY_MAX_MS of real time have gone by. Every operation of
  * a session carries the same flags, as htmdump does. May sleep.
+ *
+ * The wait ends early once the session is aborted, except for STOP and
+ * DECONFIGURE: a doomed session must still give its targets back.
  */
 static long hvt_hcall(struct hvt_target *t, unsigned long op, unsigned long p1,
 		      unsigned long p2, unsigned long p3)
@@ -198,6 +230,7 @@ static long hvt_hcall(struct hvt_target *t, unsigned long op, unsigned long p1,
 	struct hvt_session *ses = t->ses;
 	unsigned long flags = ses->nowrap ? H_HTM_FLAGS_NOWRAP : 0;
 	unsigned long deadline = jiffies + msecs_to_jiffies(HVT_BUSY_MAX_MS);
+	bool abortable = op != H_HTM_OP_STOP && op != H_HTM_OP_DECONFIGURE;
 	unsigned int ms;
 	long rc;
 
@@ -213,7 +246,8 @@ static long hvt_hcall(struct hvt_target *t, unsigned long op, unsigned long p1,
 		if (time_after_eq(jiffies, deadline))
 			return rc;
 		ms = min(ms, jiffies_to_msecs(deadline - jiffies));
-		msleep(ms);
+		if (!hvt_wait(ses, ms, abortable))
+			return rc;
 	}
 }
 
@@ -497,7 +531,7 @@ out:
 
 /*
  * Queue the work on the session's CPU. If that CPU is already offline, the work
- * runs elsewhere; hvt_push() then copies nothing.
+ * runs elsewhere; hvt_push() then copies nothing, and abort_req ends the session.
  */
 static void hvt_queue_on(int cpu, unsigned long delay)
 {
@@ -612,6 +646,7 @@ static void hvt_abort(struct hvt_session *ses, const char *why)
 {
 	pr_warn("session aborted: %s; the trace is lost\n", why);
 	hvt_stop_targets(ses, true);
+	ses->aborted = true;
 	ses->phase = HVT_DONE;
 }
 
@@ -636,6 +671,10 @@ static void hvt_session_free(struct hvt_session *ses)
 static void hvt_drain(struct hvt_session *ses)
 {
 	for (;;) {
+		if (READ_ONCE(ses->abort_req)) {
+			hvt_abort(ses, "the session's CPU is going offline");
+			return;
+		}
 		if (hvt_sink_off(ses)) {
 			hvt_abort(ses, "the session event was disabled before SESSION_END");
 			return;
@@ -679,6 +718,9 @@ static unsigned long hvt_poll_delay(struct hvt_session *ses)
 /* open -> tracing -> drain -> done; the session is freed once every event is closed */
 static void hvt_step(struct hvt_session *ses)
 {
+	if (ses->phase != HVT_DONE && READ_ONCE(ses->abort_req))
+		hvt_abort(ses, "the session's CPU is going offline");
+
 	switch (ses->phase) {
 	case HVT_OPEN:
 		if (hvt_all_gone(ses))
@@ -1039,11 +1081,63 @@ static struct pmu hvt_pmu = {
 	.free_aux	= hvt_free_aux,
 };
 
-/* The CPU named in cpumask is going away: name another one. */
+static const char * const hvt_status_name[] = {
+	"ok", "dump failed", "not traced",
+};
+
+static int hvt_session_show(struct seq_file *m, void *v)
+{
+	struct hvt_session *ses;
+	int i, ret;
+
+	ret = mutex_lock_interruptible(&hvt_mutex);
+	if (ret)
+		return ret;
+	ses = hvt_ses;
+	if (!ses) {
+		seq_puts(m, "phase idle\n");
+		goto out;
+	}
+	seq_printf(m, "phase %s%s cpu %d targets %d bytes %llu\n",
+		   hvt_phase_name[ses->phase], ses->aborted ? " (aborted)" : "",
+		   ses->cpu, ses->nr, ses->total);
+	for (i = 0; i < ses->nr; i++) {
+		struct hvt_target *t = &ses->t[i];
+
+		seq_printf(m, "%d type %u node %u chip %u core %u %s%s%s bytes %llu %s rc %ld\n",
+			   i, t->type, t->node, t->chip, t->core,
+			   t->configured ? "configured " : "",
+			   t->started ? "started " : "",
+			   t->stopped ? "stopped" : "",
+			   t->offset, hvt_status_name[t->status], t->rc);
+	}
+out:
+	mutex_unlock(&hvt_mutex);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(hvt_session);
+
+/*
+ * The CPU of a session is going away. Do not wait for the work, which may be
+ * in the middle of a slow hcall: ask it to abort, run it on another CPU so
+ * that it notices, and move the cpumask on.
+ */
 static int hvt_cpu_offline(unsigned int cpu)
 {
-	int next = cpumask_any_but(cpu_online_mask, cpu);
+	unsigned long flags;
+	bool abort = false;
+	int next;
 
+	spin_lock_irqsave(&hvt_lock, flags);
+	if (hvt_ses && hvt_ses->cpu == (int)cpu) {
+		WRITE_ONCE(hvt_ses->abort_req, true);
+		abort = true;
+	}
+	spin_unlock_irqrestore(&hvt_lock, flags);
+
+	next = cpumask_any_but(cpu_online_mask, cpu);
+	if (abort && next < nr_cpu_ids)
+		mod_delayed_work_on(next, system_percpu_wq, &hvt_work, 0);
 	if (cpu == READ_ONCE(hvt_carrier))
 		WRITE_ONCE(hvt_carrier, next < nr_cpu_ids ? next : -1);
 	return 0;
@@ -1080,11 +1174,14 @@ static int __init hvt_init(void)
 		cpuhp_remove_state(hvt_hp_state);
 		return ret;
 	}
+	hvt_debugfs = debugfs_create_dir("hvtrace", NULL);
+	debugfs_create_file("session", 0400, hvt_debugfs, NULL, &hvt_session_fops);
 	return 0;
 }
 
 static void __exit hvt_exit(void)
 {
+	debugfs_remove_recursive(hvt_debugfs);
 	perf_pmu_unregister(&hvt_pmu);	/* every event holds the module: none is left */
 	irq_work_sync(&hvt_kick_work);
 	cancel_delayed_work_sync(&hvt_work);
